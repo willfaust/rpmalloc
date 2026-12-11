@@ -931,6 +931,8 @@ uintptr_t ios_fex_band_base = 0;
 char ios_va_log[4096];
 int ios_va_log_len = 0;
 uintptr_t ios_fex_band_end = 0;
+/* bytes rpmalloc has mapped in the FEX band, and the last 256 MB step reported ([rpm-band]) */
+static _Atomic(size_t) ios_rpm_band_mapped, ios_rpm_band_step;
 
 /* MADEIRA: the dual-mapped JIT pool's RX range, [rx, end).
  *
@@ -1345,6 +1347,24 @@ os_mmap(size_t size, size_t alignment, size_t* offset, size_t* mapped_size) {
 		ptr = VirtualAlloc(0, map_size, (os_huge_pages ? MEM_LARGE_PAGES : 0) | MEM_RESERVE | do_commit, PAGE_READWRITE);
 #endif
 #ifdef FEX_IOS_HOST
+	/* 2026-11-25: how much of the FEX band rpmalloc holds, one line each time it
+	 * grows past another 256 MB. An Xbox title under XCL filled a 3 GB band
+	 * twenty seconds in (every thread start after that failed and the title
+	 * froze), and nothing said how fast it had been filling. */
+	if (ptr && ios_fex_band_base && (uintptr_t)ptr >= ios_fex_band_base) {
+		size_t now = atomic_fetch_add_explicit(&ios_rpm_band_mapped, map_size, memory_order_relaxed) + map_size;
+		size_t step = now >> 28, prev = atomic_load_explicit(&ios_rpm_band_step, memory_order_relaxed);
+		if (step > prev && atomic_compare_exchange_strong_explicit(&ios_rpm_band_step, &prev, step,
+		                                                           memory_order_relaxed, memory_order_relaxed)) {
+			char b[160];
+			int n = ios_va_cat(b, 0, "[rpm-band] FEX heap holds ");
+			n = ios_va_hex(b, n, (uintptr_t)now);
+			n = ios_va_cat(b, n, " bytes of a ");
+			n = ios_va_hex(b, n, ios_fex_band_end - ios_fex_band_base);
+			n = ios_va_cat(b, n, "-byte band\n");
+			ios_va_emit(b, n);
+		}
+	}
 	/* ml465 (#76): verdict line. Anything rpmalloc owns that lands BELOW the
 	 * FEX band is guest-writable and can be scribbled (that is exactly how the
 	 * heap metadata got poisoned three runs running). A clean run prints
@@ -1535,6 +1555,10 @@ static void
 os_munmap(void* address, size_t offset, size_t mapped_size) {
 	(void)sizeof(mapped_size);
 	address = pointer_offset(address, -(int32_t)offset);
+#ifdef FEX_IOS_HOST
+	if (ios_fex_band_base && (uintptr_t)address >= ios_fex_band_base && (uintptr_t)address < ios_fex_band_end)
+		atomic_fetch_sub_explicit(&ios_rpm_band_mapped, mapped_size, memory_order_relaxed);   /* see [rpm-band] in os_mmap */
+#endif
 #if ENABLE_UNMAP
 #if PLATFORM_WINDOWS
 	if (!VirtualFree(address, 0, MEM_RELEASE)) {
@@ -2398,18 +2422,78 @@ span_get_page_from_block(span_t* span, void* block) {
 	return (page_t*)((uintptr_t)block & span->page_address_mask);
 }
 
+#ifdef FEX_IOS_HOST
+static long fex_ios_raw_write(long fd, const void *buf, unsigned long n);
+static unsigned ios_rpm_nonzero_logs;
+
+/* Guard against non-zero headers on freshly-committed spans/pages (e.g. if a
+ * backing range ever returned stale bytes): log once and clear the 128-byte
+ * header before rpmalloc populates it. Returns 1 if any non-zero byte was seen
+ * in the header. */
+static inline int
+ios_rpm_hdr_zero_check_clear(void* hdr, const char* where) {
+	uint64_t* q = (uint64_t*)hdr;
+	size_t nq = PAGE_HEADER_SIZE / sizeof(uint64_t);
+	for (size_t k = 0; k < nq; ++k) {
+		if (UNEXPECTED(q[k] != 0)) {
+			if (ios_rpm_nonzero_logs++ < 32) {
+				char buf[192];
+				int n = ios_va_cat(buf, 0, "[rpm-nonzero] ");
+				n = ios_va_cat(buf, n, where);
+				n = ios_va_cat(buf, n, " hdr=");
+				n = ios_va_hex(buf, n, (uintptr_t)hdr);
+				n = ios_va_cat(buf, n, " off=");
+				n = ios_va_hex(buf, n, k * sizeof(uint64_t));
+				n = ios_va_cat(buf, n, " val=");
+				n = ios_va_hex(buf, n, (uintptr_t)q[k]);
+				buf[n++] = '\n';
+				fex_ios_raw_write(2, buf, (unsigned long)n);
+			}
+			memset_const(hdr, 0, PAGE_HEADER_SIZE);
+			return 1;
+		}
+	}
+	return 0;
+}
+#endif
+
 //! Find or allocate a page from the given span
 static inline page_t*
 span_allocate_page(span_t* span) {
 	// Allocate path, initialize a new chunk of memory for a page in the given span
 	rpmalloc_assert(span->page_initialized < span->page_count, "Page initialization internal failure");
 	heap_t* heap = span->heap;
+#ifdef FEX_IOS_HOST
+	if (UNEXPECTED(span->page_initialized >= span->page_count)) {
+		if (ios_rpm_nonzero_logs++ < 32) {
+			char buf[192];
+			int n = ios_va_cat(buf, 0, "[rpm-bounds] span_allocate_page OOB span=");
+			n = ios_va_hex(buf, n, (uintptr_t)span);
+			n = ios_va_cat(buf, n, " init=");
+			n = ios_va_hex(buf, n, span->page_initialized);
+			n = ios_va_cat(buf, n, " count=");
+			n = ios_va_hex(buf, n, span->page_count);
+			buf[n++] = '\n';
+			fex_ios_raw_write(2, buf, (unsigned long)n);
+		}
+		if (span->page_type < 3 && heap->span_partial[span->page_type] == span) {
+			heap->span_partial[span->page_type] = 0;
+			span->next = heap->span_used[span->page_type];
+			heap->span_used[span->page_type] = span;
+		}
+		return 0;
+	}
+#endif
 	page_t* page = pointer_offset(span, span->page_size * span->page_initialized);
 
 #if ENABLE_DECOMMIT
 	// The first page is always committed on initial span map of memory
-	if (span->page_initialized)
+	if (span->page_initialized) {
 		global_memory_interface->memory_commit(page, span->page_size);
+#ifdef FEX_IOS_HOST
+		ios_rpm_hdr_zero_check_clear(page, "span_allocate_page");
+#endif
+	}
 #endif
 	++span->page_initialized;
 
@@ -2418,7 +2502,7 @@ span_allocate_page(span_t* span) {
 	page->heap = heap;
 	rpmalloc_assert(page_is_thread_heap(page), "Page owner thread mismatch");
 
-	if (span->page_initialized == span->page_count) {
+	if (span->page_initialized >= span->page_count) {
 		// Span fully utilized
 		rpmalloc_assert(span == heap->span_partial[span->page_type], "Span partial tracking out of sync");
 		heap->span_partial[span->page_type] = 0;
@@ -2664,6 +2748,10 @@ heap_get_span(heap_t* heap, page_type_t page_type) {
 #if ENABLE_DECOMMIT
 		global_memory_interface->memory_commit(span, page_size);
 #endif
+#ifdef FEX_IOS_HOST
+		ios_rpm_hdr_zero_check_clear(span, "heap_get_span");
+		span->page_initialized = 0;
+#endif
 		span->heap = heap;
 		span->page_type = page_type;
 		span->page_count = page_count;
@@ -2789,7 +2877,15 @@ ios_skip_thread_free_drain:;
 	span_t* span = heap_get_span(heap, page_type);
 	if (EXPECTED(span != 0)) {
 		page = span_allocate_page(span);
-		heap_make_free_page_available(page->heap, size_class, page);
+#ifdef FEX_IOS_HOST
+		if (UNEXPECTED(page == 0)) {
+			span = heap_get_span(heap, page_type);
+			if (span != 0)
+				page = span_allocate_page(span);
+		}
+#endif
+		if (EXPECTED(page != 0))
+			heap_make_free_page_available(page->heap, size_class, page);
 	}
 
 	return page;
@@ -2888,6 +2984,9 @@ heap_allocate_block_huge(heap_t* heap, size_t size, unsigned int zero) {
 		span_t* span = block;
 #if ENABLE_DECOMMIT
 		global_memory_interface->memory_commit(span, alloc_size);
+#endif
+#ifdef FEX_IOS_HOST
+		ios_rpm_hdr_zero_check_clear(span, "heap_allocate_block_huge");
 #endif
 		span->heap = heap;
 		span->page_type = PAGE_HUGE;
@@ -3180,6 +3279,55 @@ fex_ios_ulock_wake(uint32_t operation, void *addr, uint64_t wake_value) {
 }
 #endif
 
+#ifndef FEX_IOS_RPM_SPIN_ONLY
+/* write(2, buf, n) by syscall 4: no CRT, no TEB, no allocation */
+__attribute__((naked, noinline)) static long
+fex_ios_raw_write(long fd, const void *buf, unsigned long n) {
+	__asm__ volatile(
+		"mov x16, #4\n"
+		"svc #0x80\n"
+		"ret\n" ::: "memory");
+}
+static char *fex_ios_put_hex(char *p, uint64_t v) {
+	int i, started = 0;
+	*p++ = '0'; *p++ = 'x';
+	for (i = 60; i >= 0; i -= 4) {
+		unsigned d = (unsigned)((v >> i) & 0xf);
+		if (d || started || i == 0) { *p++ = (char)(d < 10 ? '0' + d : 'a' + d - 10); started = 1; }
+	}
+	return p;
+}
+static char *fex_ios_put_str(char *p, const char *s) {
+	while (*s) *p++ = *s++;
+	return p;
+}
+static unsigned fex_ios_rpm_reports;
+static _Atomic(uintptr_t) fex_ios_rpm_taker;   /* where the owner took the lock (return address) */
+/* "[rpm-lock] waiter <self> asleep <n> x 20 ms: owner <owner> depth <d> state <s> sleeps <a> wakes <b>" */
+static void fex_ios_rpm_report(unsigned slept, uintptr_t self) {
+	char buf[256], *p = buf;
+	if (fex_ios_rpm_reports++ > 64) return;
+	p = fex_ios_put_str(p, "[rpm-lock] waiter ");
+	p = fex_ios_put_hex(p, self);
+	p = fex_ios_put_str(p, " asleep ");
+	p = fex_ios_put_hex(p, slept);
+	p = fex_ios_put_str(p, " x 20 ms: owner ");
+	p = fex_ios_put_hex(p, atomic_load_explicit(&fex_ios_rpm_owner, memory_order_acquire));
+	p = fex_ios_put_str(p, " depth ");
+	p = fex_ios_put_hex(p, fex_ios_rpm_depth);
+	p = fex_ios_put_str(p, " state ");
+	p = fex_ios_put_hex(p, atomic_load_explicit(&fex_ios_rpm_state, memory_order_relaxed));
+	p = fex_ios_put_str(p, " sleeps ");
+	p = fex_ios_put_hex(p, atomic_load_explicit(&fex_ios_rpm_sleeps, memory_order_relaxed));
+	p = fex_ios_put_str(p, " wakes ");
+	p = fex_ios_put_hex(p, atomic_load_explicit(&fex_ios_rpm_wakes, memory_order_relaxed));
+	p = fex_ios_put_str(p, " taken at ");
+	p = fex_ios_put_hex(p, atomic_load_explicit(&fex_ios_rpm_taker, memory_order_relaxed));
+	*p++ = '\n';
+	fex_ios_raw_write(2, buf, (unsigned long)(p - buf));
+}
+#endif
+
 void fex_ios_rpm_lock(void) {
 	uintptr_t self;
 	uint32_t c = 0;
@@ -3212,17 +3360,28 @@ void fex_ios_rpm_lock(void) {
 #else
 		/* the three-state mutex: announce a sleeper, sleep while the word says held, take it as 2 */
 		if (c != 2) c = atomic_exchange_explicit(&fex_ios_rpm_state, 2, memory_order_acquire);
-		while (c != 0) {
-			atomic_fetch_add_explicit(&fex_ios_rpm_sleeps, 1, memory_order_relaxed);
-			fex_ios_ulock_wait(FEX_IOS_UL_COMPARE_AND_WAIT | FEX_IOS_ULF_NO_ERRNO, (void *)&fex_ios_rpm_state, 2,
-			                   FEX_IOS_RPM_SLEEP_US);
-			c = atomic_exchange_explicit(&fex_ios_rpm_state, 2, memory_order_acquire);
+		{
+			unsigned slept = 0;
+			while (c != 0) {
+				atomic_fetch_add_explicit(&fex_ios_rpm_sleeps, 1, memory_order_relaxed);
+				fex_ios_ulock_wait(FEX_IOS_UL_COMPARE_AND_WAIT | FEX_IOS_ULF_NO_ERRNO, (void *)&fex_ios_rpm_state, 2,
+				                   FEX_IOS_RPM_SLEEP_US);
+				c = atomic_exchange_explicit(&fex_ios_rpm_state, 2, memory_order_acquire);
+				/* Madeira 2026-12-02 (heavy multi-thread deadlock diagnostics: 20 threads asleep here for minutes, none
+				 * running): a waiter past ~5 s, then every ~60 s, names the owner (its TEB | 1, as
+				 * the Madeira thread sampler prints TEBs) - nothing that allocates or locks */
+				if (c != 0 && (++slept == 250 || (slept > 250 && slept % 3000 == 0)))
+					fex_ios_rpm_report(slept, self);
+			}
 		}
 #endif
 	}
 taken:
 	atomic_store_explicit(&fex_ios_rpm_owner, self, memory_order_release);
 	fex_ios_rpm_depth = 1;
+#ifndef FEX_IOS_RPM_SPIN_ONLY
+	atomic_store_explicit(&fex_ios_rpm_taker, (uintptr_t)__builtin_return_address(0), memory_order_relaxed);
+#endif
 }
 void fex_ios_rpm_unlock(void) {
 	if (fex_ios_rpm_enabled <= 0) return;
